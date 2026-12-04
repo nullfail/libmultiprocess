@@ -25,7 +25,7 @@ void CustomBuildField(TypeList<>,
     InvokeContext& invoke_context,
     Output&& output)
 {
-    output.set(kj::heap<ProxyServer<ThreadMap>>(invoke_context.connection));
+    invoke_context.syncRequest([&] { output.set(kj::heap<ProxyServer<ThreadMap>>(invoke_context.connection)); });
 }
 
 template <typename Input>
@@ -35,7 +35,7 @@ decltype(auto) CustomReadField(TypeList<>,
     InvokeContext& invoke_context,
     Input&& input)
 {
-    invoke_context.connection.m_thread_map = input.get();
+    invoke_context.syncRequest([&] { invoke_context.connection.m_thread_map = input.get(); });
 }
 } // namespace mp
 

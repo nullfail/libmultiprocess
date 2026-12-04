@@ -30,7 +30,8 @@ void CustomBuildField(TypeList<std::unique_ptr<Impl>>,
 {
     if (value) {
         using Interface = typename decltype(output.get())::Calls;
-        output.set(CustomMakeProxyServer<Interface, Impl>(invoke_context, std::shared_ptr<Impl>(value.release())));
+        std::shared_ptr<Impl> impl(value.release());
+        invoke_context.syncRequest([&] { output.set(CustomMakeProxyServer<Interface, Impl>(invoke_context, std::move(impl))); });
     }
 }
 
@@ -44,7 +45,8 @@ void CustomBuildField(TypeList<std::shared_ptr<Impl>>,
 {
     if (value) {
         using Interface = typename decltype(output.get())::Calls;
-        output.set(CustomMakeProxyServer<Interface, Impl>(invoke_context, std::forward<Value>(value)));
+        std::shared_ptr<Impl> impl(std::forward<Value>(value));
+        invoke_context.syncRequest([&] { output.set(CustomMakeProxyServer<Interface, Impl>(invoke_context, std::move(impl))); });
     }
 }
 
@@ -60,7 +62,7 @@ void CustomBuildField(TypeList<Impl&>,
     // wrapped implementation when the proxy client is destroyed or
     // disconnected.
     using Interface = typename decltype(output.get())::Calls;
-    output.set(CustomMakeProxyServer<Interface, Impl>(invoke_context, std::shared_ptr<Impl>(&value, [](Impl*){})));
+    invoke_context.syncRequest([&] { output.set(CustomMakeProxyServer<Interface, Impl>(invoke_context, std::shared_ptr<Impl>(&value, [](Impl*){}))); });
 }
 
 template <typename Interface, typename Impl>
@@ -87,7 +89,7 @@ decltype(auto) CustomReadField(TypeList<std::unique_ptr<LocalType>>,
     using Interface = typename Decay<decltype(input.get())>::Calls;
     if (CustomHasField(TypeList<LocalType>(), invoke_context, input)) {
         return read_dest.construct(
-                                   CustomMakeProxyClient<Interface, LocalType>(invoke_context, std::move(input.get())));
+                                   SyncValue(invoke_context, [&] { return CustomMakeProxyClient<Interface, LocalType>(invoke_context, TakeCapability(input)); }));
     }
     return read_dest.construct();
 }
@@ -103,7 +105,7 @@ decltype(auto) CustomReadField(TypeList<std::shared_ptr<LocalType>>,
     using Interface = typename Decay<decltype(input.get())>::Calls;
     if (CustomHasField(TypeList<LocalType>(), invoke_context, input)) {
         return read_dest.construct(
-            CustomMakeProxyClient<Interface, LocalType>(invoke_context, std::move(input.get())));
+            SyncValue(invoke_context, [&] { return CustomMakeProxyClient<Interface, LocalType>(invoke_context, TakeCapability(input)); }));
     }
     return read_dest.construct();
 }
