@@ -13,6 +13,7 @@
 #include <capnp/rpc-twoparty.h>
 
 #include <any>
+#include <atomic>
 #include <assert.h>
 #include <algorithm>
 #include <condition_variable>
@@ -34,6 +35,14 @@ struct Listener;
 
 struct InvokeContext
 {
+    explicit InvokeContext(Connection& connection) : connection{connection} {}
+    virtual ~InvokeContext() = default;
+
+    //! Call fn() on the event loop thread, for code that has to run there,
+    //! like GetCapability() and SyncValue(). ServerInvokeContext overrides this
+    //! to skip fn() if the request was canceled.
+    virtual void syncRequest(kj::FunctionParam<void()> fn);
+
     Connection& connection;
 };
 
@@ -55,22 +64,41 @@ struct ServerInvokeContext : InvokeContext
     CallContext& call_context;
     int req;
     //! For IPC methods that execute asynchronously, not on the event-loop
-    //! thread: lock preventing the event-loop thread from freeing the params or
-    //! results structs if the request is canceled while the worker thread is
-    //! reading params (`call_context.getParams()`) or writing results
-    //! (`call_context.getResults()`).
-    Lock* cancel_lock{nullptr};
-    //! For IPC methods that execute asynchronously, not on the event-loop
-    //! thread, this is set to true if the IPC call was canceled by the client
-    //! or canceled by a disconnection. If the call runs on the event-loop
-    //! thread, it can't be canceled. This should be accessed with cancel_lock
-    //! held if it is not null, since in the asynchronous case it is accessed
-    //! from multiple threads.
-    bool request_canceled{false};
+    //! thread, this is set to true by the event loop thread if the IPC call was
+    //! canceled by the client or canceled by a disconnection. The params and
+    //! results structs stay valid after cancellation, because the worker holds
+    //! a reference to the call context (see PassField for mp.Context).
+    std::atomic<bool> request_canceled{false};
 
     ServerInvokeContext(ProxyServer& proxy_server, CallContext& call_context, int req)
         : InvokeContext{*proxy_server.m_context.connection}, proxy_server{proxy_server}, call_context{call_context}, req{req}
     {
+    }
+
+    //! Call fn() on the event loop thread, or skip it if the request was
+    //! canceled, and throw InterruptException in that case. Checking
+    //! request_canceled on the event loop thread is enough to order fn()
+    //! against cancellation, because only the event loop thread sets it, and
+    //! ~Connection sets it (through m_canceler) before destroying anything.
+    void syncRequest(kj::FunctionParam<void()> fn) override
+    {
+        throwIfCanceledAfter([&] {
+            proxy_server.m_context.loop->sync([&] {
+                if (!request_canceled) fn();
+            });
+        });
+    }
+
+    //! Call fn(), then throw InterruptException if the request was canceled,
+    //! so the caller stops instead of building results for a canceled request.
+    //! If fn() itself threw, the InterruptException takes precedence over its
+    //! exception, which could not be returned to the canceled caller anyway.
+    template <typename Fn>
+    decltype(auto) throwIfCanceledAfter(Fn&& fn)
+    {
+        return TryFinally(std::forward<Fn>(fn), [&] {
+            if (request_canceled) throw InterruptException{"canceled"};
+        });
     }
 };
 
@@ -550,6 +578,57 @@ public:
     //! connection is destroyed.
     CleanupList m_sync_cleanup_fns;
 };
+
+//! Take the capability held by a Cap'n Proto field. Must be called on the
+//! event loop thread (see GetCapability()).
+template <typename Input>
+auto TakeCapability(Input&& input)
+{
+    using Client = std::remove_cvref_t<decltype(input.get())>;
+    if constexpr (std::is_lvalue_reference_v<decltype(input.get())>) {
+        // The input holds a client that was already read from the message, for
+        // example a ValueField from ReadList().
+        return Client{kj::mv(input.get())};
+    } else {
+        return Client{input.get()};
+    }
+}
+
+//! Call fn() on the event loop thread and return its result.
+//!
+//! Use this for code that uses invoke_context.connection, like building a
+//! ProxyClient or ProxyServer. The Connection is destroyed on the event loop
+//! thread, and ~Connection cancels the server requests using it before
+//! destroying anything, so for a server request, fn() either runs before
+//! ~Connection, or is skipped because the request is canceled, and
+//! InterruptException is thrown instead.
+template <typename Fn>
+auto SyncValue(InvokeContext& invoke_context, Fn&& fn) -> decltype(fn())
+{
+    auto& loop{*invoke_context.connection.m_loop};
+    // Testing hooks to simulate a disconnect before and after fn() runs.
+    if (loop.testing_hook_misc) loop.testing_hook_misc(std::string{"SyncValue:before"});
+    std::optional<decltype(fn())> result;
+    invoke_context.syncRequest([&] { result.emplace(fn()); });
+    // If the request was canceled, syncRequest() threw InterruptException
+    // instead of returning without setting result.
+    assert(result);
+    if (loop.testing_hook_misc) loop.testing_hook_misc(std::string{"SyncValue:after"});
+    return std::move(*result);
+}
+
+//! Read a capability from a Cap'n Proto field on the event loop thread.
+//!
+//! Reading a capability adds a reference to its ClientHook, and ClientHook
+//! reference counts are not atomic. The event loop thread updates the same
+//! counts when other messages refer to the capability, when it is released, and
+//! when the connection is closed, so reading it on another thread is a data
+//! race that could free the ClientHook while it is still in use.
+template <typename Input>
+auto GetCapability(InvokeContext& invoke_context, Input&& input)
+{
+    return SyncValue(invoke_context, [&] { return TakeCapability(input); });
+}
 
 //! Vat id for server side of connection. Required argument to RpcSystem::bootStrap()
 //!
