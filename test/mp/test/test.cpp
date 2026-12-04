@@ -1012,5 +1012,90 @@ KJ_TEST("Calling IPC method after destroy and destroy during a call")
     loop.sync([&] { bar2.reset(); });
 }
 
+KJ_TEST("Canceling a call while reading a list of capability params")
+{
+    // Item 0 of the list is read, then the request is canceled before item 1
+    // is read. GetCapability() throws InterruptException, and item 0's
+    // ProxyClient is destroyed while unwinding, which calls the remote
+    // destroy() method and waits for the event loop thread. This must not
+    // deadlock, so the event loop thread must not wait for the worker thread
+    // when the request is canceled.
+    TestSetup setup{/*client_owns_connection=*/false};
+    ProxyClient<messages::FooInterface>* foo = setup.client.get();
+    foo->initThreadMap();
+    EventLoop& loop{*setup.server->m_context.loop};
+    int reads{0};
+    // Wait for the server request to finish before the test ends, so the
+    // worker is no longer using the hook or the variables it refers to.
+    std::promise<void> request_done;
+    bool request_done_set{false};
+    loop.testing_hook_async_request_done = [&] {
+        if (!request_done_set) request_done.set_value();
+        request_done_set = true;
+    };
+    loop.testing_hook_misc = [&](std::any arg) {
+        auto* name{std::any_cast<std::string>(&arg)};
+        // Each list item calls SyncValue() twice: once to read the
+        // capability and once to build its ProxyClient. Item 1 is read by the
+        // third call.
+        if (!name || *name != "SyncValue:before") return;
+        if (++reads != 3) return;
+        // Before item 1 is read: disconnect and give the event loop time
+        // to cancel the request.
+        setup.client_disconnect();
+        std::this_thread::sleep_for(std::chrono::milliseconds{500});
+    };
+    std::vector<std::unique_ptr<Bar>> bars;
+    bars.push_back(std::make_unique<SimpleBar>(1));
+    bars.push_back(std::make_unique<SimpleBar>(2));
+    EXPECT_EXCEPTION(foo->sumBars(std::move(bars)), "IPC client method call interrupted by disconnect.");
+    request_done.get_future().get();
+}
+
+//! Disconnect at a hook point on the worker thread while it reads a callback
+//! param, and check that the request is interrupted instead of using the
+//! server Connection after it is destroyed.
+static void TestDisconnectAtHook(const std::string& hook_name)
+{
+    TestSetup setup{/*client_owns_connection=*/false};
+    ProxyClient<messages::FooInterface>* foo = setup.client.get();
+    foo->initThreadMap();
+    EventLoop& loop{*setup.server->m_context.loop};
+    bool fired{false};
+    // Wait for the server request to finish before the test ends, so the
+    // worker is no longer using the hook or the variables it refers to.
+    std::promise<void> request_done;
+    bool request_done_set{false};
+    loop.testing_hook_async_request_done = [&] {
+        if (!request_done_set) request_done.set_value();
+        request_done_set = true;
+    };
+    loop.testing_hook_misc = [&](std::any arg) {
+        auto* name{std::any_cast<std::string>(&arg)};
+        if (!name || *name != hook_name || fired) return;
+        fired = true;
+        setup.client_disconnect();
+        std::this_thread::sleep_for(std::chrono::milliseconds{500});
+    };
+    class Callback : public FooCallback
+    {
+    public:
+        int call(int arg) override { return arg; }
+    };
+    EXPECT_EXCEPTION(foo->callbackUnique(std::make_unique<Callback>(), 1), "IPC client method call interrupted by disconnect.");
+    request_done.get_future().get();
+    KJ_EXPECT(fired);
+}
+
+KJ_TEST("Server connection destroyed before a ProxyClient param is built")
+{
+    TestDisconnectAtHook("SyncValue:before");
+}
+
+KJ_TEST("Server connection destroyed after a ProxyClient param is built")
+{
+    TestDisconnectAtHook("SyncValue:after");
+}
+
 } // namespace test
 } // namespace mp

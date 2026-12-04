@@ -40,6 +40,7 @@ interface FooInterface $Proxy.wrap("mp::test::FooImplementation") {
     listBars @25 (context :Proxy.Context, n :Int32) -> (result :List(BarInterface));
     callMessageAsync @26 (context :Proxy.Context) -> (result :FooMessage);
     callbackFlat @27 (context :Proxy.Context, callback :FlatCallback, arg: Int32) -> (result :Int32);
+    sumBars @28 (context :Proxy.Context, bars :List(BarInterface)) -> (result :Int32);
 }
 
 interface FooInit $Proxy.wrap("mp::test::FooInit") {

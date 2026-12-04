@@ -605,11 +605,15 @@ auto TakeCapability(Input&& input)
 template <typename Fn>
 auto SyncValue(InvokeContext& invoke_context, Fn&& fn) -> decltype(fn())
 {
+    auto& loop{*invoke_context.connection.m_loop};
+    // Testing hooks to simulate a disconnect before and after fn() runs.
+    if (loop.testing_hook_misc) loop.testing_hook_misc(std::string{"SyncValue:before"});
     std::optional<decltype(fn())> result;
     invoke_context.syncRequest([&] { result.emplace(fn()); });
     // If the request was canceled, syncRequest() threw InterruptException
     // instead of returning without setting result.
     assert(result);
+    if (loop.testing_hook_misc) loop.testing_hook_misc(std::string{"SyncValue:after"});
     return std::move(*result);
 }
 
